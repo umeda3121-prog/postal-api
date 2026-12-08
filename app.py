@@ -223,10 +223,60 @@ def detect_column(df, requested):
     raise ValueError(f"住所の列が判別できません。column パラメータで指定してください。列: {list(df.columns)}")
 
 
+MAX_ROWS = int(os.environ.get("MAX_ROWS", 20000))
+
+UPLOAD_PAGE = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>住所に郵便番号をつける</title>
+<style>
+ body{font-family:system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;max-width:560px;margin:40px auto;padding:0 20px;color:#222;line-height:1.7}
+ h1{font-size:1.4rem} .box{border:2px dashed #aaa;border-radius:12px;padding:28px;text-align:center;background:#fafafa}
+ input[type=text]{width:100%;padding:8px;box-sizing:border-box;margin-top:4px}
+ button{margin-top:16px;padding:10px 28px;font-size:1rem;border:0;border-radius:8px;background:#c8102e;color:#fff;cursor:pointer}
+ button:disabled{background:#999} #msg{margin-top:14px;min-height:1.5em} small{color:#666}
+</style></head><body>
+<h1>住所リストに郵便番号をつける</h1>
+<p>CSV または Excel をアップロードすると、「郵便番号」「判定」列を追加した Excel が返ってきます。</p>
+<form id="f" class="box">
+ <input type="file" name="file" accept=".csv,.xlsx,.xls" required><br><br>
+ <label style="display:block;text-align:left">住所の列名（空欄なら自動検出）
+  <input type="text" name="column" placeholder="例：住所"></label>
+ <button id="b">変換してダウンロード</button>
+ <div id="msg"></div>
+</form>
+<p><small>最大10MB・20,000行まで。データは日本郵便の郵便番号データを使用しています。アップロードしたファイルはサーバーに保存されません。</small></p>
+<script>
+document.getElementById('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const b = document.getElementById('b'), m = document.getElementById('msg');
+  b.disabled = true; m.textContent = '処理中…';
+  try {
+    const r = await fetch('/fill', {method:'POST', body:new FormData(e.target)});
+    if (!r.ok) { const j = await r.json().catch(()=>({})); throw new Error(j.error || ('エラー ' + r.status)); }
+    const blob = await r.blob();
+    const cd = r.headers.get('Content-Disposition') || '';
+    const name = decodeURIComponent((cd.match(/filename\\*=UTF-8''([^;]+)/) || [,'郵便番号付き.xlsx'])[1]);
+    const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    m.textContent = 'ダウンロードしました';
+  } catch (err) { m.textContent = err.message; }
+  b.disabled = false;
+});
+</script></body></html>"""
+
+
 def create_app(index_path=KEN_ALL_PATH):
     app = Flask(__name__)
-    app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
+    app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 公開サーバーなので10MBまで
     index = PostalIndex(index_path)
+
+    @app.get("/")
+    def home():
+        return UPLOAD_PAGE
+
+    @app.errorhandler(413)
+    def too_large(_):
+        return jsonify(error="ファイルが大きすぎます（10MBまで）"), 413
 
     @app.get("/health")
     def health():
@@ -250,13 +300,15 @@ def create_app(index_path=KEN_ALL_PATH):
             col = detect_column(df, request.form.get("column") or request.args.get("column"))
         except ValueError as e:
             return jsonify(error=str(e)), 400
+        if len(df) > MAX_ROWS:
+            return jsonify(error=f"1回のアップロードは{MAX_ROWS}行までです（{len(df)}行ありました）"), 400
 
         results = [index.lookup(a) if str(a).strip() else ("", "空欄", "") for a in df[col]]
         pos = list(df.columns).index(col)
         df.insert(pos, "郵便番号", [fmt(r[0]) for r in results])
         df["判定"] = [r[1] for r in results]
 
-        out_kind = (request.form.get("format") or request.args.get("format") or kind).lower()
+        out_kind = (request.form.get("format") or request.args.get("format") or "xlsx").lower()
         base = os.path.splitext(fs.filename or "addresses")[0]
         buf = io.BytesIO()
         if out_kind == "xlsx":

@@ -1,5 +1,15 @@
 # 住所 → 郵便番号 付与API
 
+ブラウザで開いて CSV / Excel をアップロードすると、郵便番号列を追加した Excel が返ってきます。
+
+## 公開（Render）
+1. https://render.com にGitHubアカウントでログイン
+2. New → Blueprint → このリポジトリを選ぶ（render.yaml を自動で読み込みます）
+3. 数分でビルド完了。表示される https://postal-api-xxxx.onrender.com が公開URLです
+   - ビルド時に日本郵便のデータを自動ダウンロードします
+   - 無料プランは15分アクセスがないと停止し、次のアクセスで起動に30秒〜1分ほどかかります
+   - 郵便番号データの更新は Render の「Manual Deploy」で再ビルドすれば反映されます
+
 ## セットアップ
 1. `pip install -r requirements.txt`
 2. 日本郵便の「住所の郵便番号（1レコード1行、UTF-8形式）」をダウンロード
@@ -15,7 +25,7 @@
 curl -F "file=@住所リスト.csv" http://localhost:8000/fill -o 結果.csv
 # 列名を指定・Excelで受け取る
 curl -F "file=@list.xlsx" -F "column=所在地" -F "format=xlsx" http://localhost:8000/fill -o out.xlsx
-# 1件だけ
+# 1件だけ（format=csv でCSVでも受け取れます）
 curl -G --data-urlencode "address=東京都千代田区千代田1-1" http://localhost:8000/lookup
 ```
 
