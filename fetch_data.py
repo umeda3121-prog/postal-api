@@ -1,30 +1,73 @@
-"""日本郵便の郵便番号データ（UTF-8版）をダウンロードして utf_ken_all.csv に展開する。
-デプロイ時のビルドで実行される。"""
+"""日本郵便の郵便番号データをダウンロードして展開する（デプロイ時のビルドで実行）。
+
+- utf_ken_all.csv : 住所の郵便番号（必須。取れなければビルド失敗）
+- jigyosyo.csv    : 大口事業所の個別郵便番号（任意。取れなくても住所検索だけで動く）
+  ※ 元データは Shift_JIS なので UTF-8 に変換して保存する
+"""
 import io
 import os
+import sys
 import urllib.request
 import zipfile
 
-URLS = [
-    "https://www.post.japanpost.jp/service/search/zipcode/download/utf/zip/utf_ken_all.zip",  # 現行
-    "https://www.post.japanpost.jp/zipcode/dl/utf/zip/utf_ken_all.zip",  # 旧URL（予備）
-]
-DEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "utf_ken_all.csv")
+HERE = os.path.dirname(os.path.abspath(__file__))
+BASE = "https://www.post.japanpost.jp"
 
-data, errors = None, []
-for url in URLS:
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 postal-api"})
-        with urllib.request.urlopen(req, timeout=120) as r:
-            data = r.read()
-        print("downloaded", url)
-        break
-    except Exception as e:  # noqa: BLE001
-        errors.append(f"{url}: {e}")
-if data is None:
-    raise SystemExit("郵便番号データを取得できませんでした:\n" + "\n".join(errors))
-with zipfile.ZipFile(io.BytesIO(data)) as z:
-    name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
-    with open(DEST, "wb") as f:
-        f.write(z.read(name))
-print("saved", DEST, os.path.getsize(DEST), "bytes")
+DATASETS = [
+    {
+        "dest": "utf_ken_all.csv",
+        "required": True,
+        "urls": [
+            BASE + "/service/search/zipcode/download/utf/zip/utf_ken_all.zip",  # 現行
+            BASE + "/zipcode/dl/utf/zip/utf_ken_all.zip",  # 旧URL（予備）
+        ],
+    },
+    {
+        "dest": "jigyosyo.csv",
+        "required": False,
+        "urls": [
+            BASE + "/service/search/zipcode/download/office/zip/jigyosyo.zip",  # 現行
+            BASE + "/zipcode/dl/jigyosyo/zip/jigyosyo.zip",  # 旧URL（予備）
+        ],
+    },
+]
+
+
+def download(urls):
+    errors = []
+    for url in urls:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 postal-api"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                data = r.read()
+            print("downloaded", url)
+            return data, errors
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{url}: {e}")
+    return None, errors
+
+
+def to_utf8(raw: bytes) -> bytes:
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            return raw.decode(enc).encode("utf-8")
+        except UnicodeDecodeError:
+            continue
+    return raw
+
+
+for ds in DATASETS:
+    data, errors = download(ds["urls"])
+    if data is None:
+        msg = f"{ds['dest']} を取得できませんでした:\n" + "\n".join(errors)
+        if ds["required"]:
+            raise SystemExit(msg)
+        print("WARNING:", msg, file=sys.stderr)
+        continue
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        name = next(n for n in z.namelist() if n.lower().endswith(".csv"))
+        raw = z.read(name)
+    dest = os.path.join(HERE, ds["dest"])
+    with open(dest, "wb") as f:
+        f.write(to_utf8(raw))
+    print("saved", dest, os.path.getsize(dest), "bytes")

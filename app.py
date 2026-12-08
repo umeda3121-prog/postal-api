@@ -218,6 +218,115 @@ class PostalIndex:
         return zips[0], f"要確認(候補: {' / '.join(zips)})", p + c + tname
 
 
+# ---------------------------------------------------------------- 大口事業所
+JIGYOSYO_PATH = os.environ.get(
+    "JIGYOSYO_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "jigyosyo.csv")
+)
+
+CORP_WORDS = [
+    "株式会社", "有限会社", "合同会社", "合資会社", "合名会社", "相互会社",
+    "一般社団法人", "公益社団法人", "一般財団法人", "公益財団法人", "社会福祉法人", "医療法人社団",
+    "医療法人財団", "医療法人", "学校法人", "宗教法人", "特定非営利活動法人", "独立行政法人",
+    "国立大学法人", "地方独立行政法人", "NPO法人",
+    "(株)", "(有)", "(合)", "(社)", "(財)", "(医)", "(学)", "(福)", "㈱", "㈲",
+]
+
+
+def normalize_name(s: str) -> str:
+    s = unicodedata.normalize("NFKC", str(s)).upper()
+    s = re.sub(r"[\s・,.、。]", "", s)
+    for w in CORP_WORDS:
+        s = s.replace(unicodedata.normalize("NFKC", w).upper(), "")
+    return s
+
+
+def banchi_key(s: str) -> str:
+    """'1丁目1番1号' と '1-1-1' を同じ形にそろえる（番地の比較用）"""
+    s = normalize(s)
+    s = re.sub(r"丁目|番地|番|の", "-", s)
+    s = s.replace("号", "")
+    s = re.sub(r"-+", "-", s).strip("-")
+    return s
+
+
+class OfficeIndex:
+    """日本郵便「大口事業所等個別番号データ」(jigyosyo.csv)。会社名＋住所の両方が一致したときだけ使う"""
+
+    def __init__(self, path: str):
+        self.by_name = defaultdict(list)  # 正規化した会社名 -> [(住所キー, 番地キー, 郵便番号, 表示名)]
+        self.size = 0
+        if not path or not os.path.exists(path):
+            return
+        with open(path, "rb") as f:
+            raw = f.read()
+        for enc in ("utf-8-sig", "cp932"):
+            try:
+                text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        df = pd.read_csv(io.StringIO(text), header=None, dtype=str).fillna("")
+        for r in df.itertuples(index=False):
+            name, pref, city, town, banchi, zip7, kind, fix = r[2], r[3], r[4], r[5], r[6], r[7], r[10], r[12]
+            if kind == "1" or fix == "5":  # 私書箱・廃止分は除外
+                continue
+            key = normalize_name(name)
+            if not key:
+                continue
+            town = PAREN.sub("", town)
+            self.by_name[key].append(
+                (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, name)
+            )
+            self.size += 1
+
+    def lookup(self, name: str, address: str):
+        """戻り値: (郵便番号, 判定, 照合した事業所名) または None"""
+        if not self.size or not str(name).strip() or not str(address).strip():
+            return None
+        entries = self.by_name.get(normalize_name(name))
+        if not entries:
+            return None
+        a = normalize(address)
+        a = re.sub(r"^〒?\d{3}-?\d{4}", "", a)
+        hits = []
+        for pref, city_town, banchi, z, disp in entries:
+            if a.startswith(pref + city_town):
+                rest = a[len(pref + city_town):]
+            elif a.startswith(city_town):
+                rest = a[len(city_town):]
+            else:
+                continue
+            hits.append((banchi, z, disp, banchi_key(rest)))
+        if not hits:
+            return None
+        zips = sorted({h[1] for h in hits})
+        if len(zips) == 1:
+            return zips[0], "一致(事業所)", hits[0][2]
+        # 同じ会社・同じ町に複数の番号 → 番地で絞り込む
+        exact = sorted({h[1] for h in hits if h[0] and h[3].startswith(h[0])})
+        if len(exact) == 1:
+            return exact[0], "一致(事業所)", hits[0][2]
+        if hits[0][3] and re.match(r"\d", hits[0][3]):
+            return None  # 番地まで書かれているのにどの事業所とも合わない → 一般の郵便番号へ
+        return zips[0], f"要確認(事業所の候補: {' / '.join(fmt(z) for z in zips)})", hits[0][2]
+
+
+NAME_COL_KEYS = ["会社名", "企業名", "法人名", "社名", "事業所名", "団体名", "名称", "宛名", "名前", "氏名",
+                 "company", "name"]
+
+
+def detect_name_column(df, requested, address_col):
+    if requested:
+        if requested not in df.columns:
+            raise ValueError(f"列 '{requested}' がありません。列: {list(df.columns)}")
+        return requested
+    for k in NAME_COL_KEYS:  # 優先度順
+        for c in df.columns:
+            if c != address_col and k in unicodedata.normalize("NFKC", str(c)).lower():
+                return c
+    return None
+
+
 def fmt(z: str) -> str:
     return f"{z[:3]}-{z[3:]}" if len(z) == 7 else z
 
@@ -288,9 +397,11 @@ UPLOAD_PAGE = """<!DOCTYPE html>
  #file{display:none} #msg{margin-top:14px;min-height:1.5em} #msg.err{color:#c8102e} small{color:#666}
 </style></head><body>
 <h1>住所リストに郵便番号をつける</h1>
-<p>CSV または Excel をアップロードすると、「郵便番号」「判定」列を追加した Excel が返ってきます。</p>
+<p>CSV または Excel をアップロードすると、「郵便番号」「判定」列を追加した Excel が返ってきます。会社名の列があれば、大口事業所の個別郵便番号も反映します。</p>
 <label class="col">住所の列名（空欄なら自動検出）
  <input type="text" id="column" placeholder="例：住所"></label>
+<label class="col">会社名の列名（空欄なら自動検出・大口事業所の個別番号に使用）
+ <input type="text" id="name_column" placeholder="例：会社名"></label>
 <div id="drop" role="button" tabindex="0">
  <div class="big">ここにファイルをドラッグ＆ドロップ</div>
  <div class="sub">またはクリックしてファイルを選択（.csv / .xlsx）</div>
@@ -323,6 +434,7 @@ async function convert(file) {
   const fd = new FormData();
   fd.append('file', file);
   fd.append('column', document.getElementById('column').value);
+  fd.append('name_column', document.getElementById('name_column').value);
   drop.classList.add('busy'); show('「' + file.name + '」を変換中…');
   try {
     const r = await fetch('/fill', {method: 'POST', body: fd});
@@ -338,10 +450,17 @@ async function convert(file) {
 </script></body></html>"""
 
 
-def create_app(index_path=KEN_ALL_PATH):
+def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
     app = Flask(__name__)
     app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 公開サーバーなので10MBまで
     index = PostalIndex(index_path)
+    offices = OfficeIndex(office_path)
+
+    def lookup_one(address, name=""):
+        if not str(address).strip():
+            return "", "空欄", ""
+        r = offices.lookup(name, address) if name else None
+        return r or index.lookup(address)
 
     @app.get("/")
     def home():
@@ -353,14 +472,14 @@ def create_app(index_path=KEN_ALL_PATH):
 
     @app.get("/health")
     def health():
-        return {"status": "ok", "records": index.size}
+        return {"status": "ok", "records": index.size, "office_records": offices.size}
 
     @app.get("/lookup")
     def lookup():
         addr = request.args.get("address", "")
         if not addr:
             return jsonify(error="address を指定してください"), 400
-        z, status, matched = index.lookup(addr)
+        z, status, matched = lookup_one(addr, request.args.get("name", ""))
         return jsonify(address=addr, postal_code=fmt(z), status=status, matched=matched)
 
     @app.post("/fill")
@@ -371,12 +490,15 @@ def create_app(index_path=KEN_ALL_PATH):
         try:
             df, kind = read_table(fs)
             col = detect_column(df, request.form.get("column") or request.args.get("column"))
+            name_col = detect_name_column(
+                df, request.form.get("name_column") or request.args.get("name_column"), col)
         except ValueError as e:
             return jsonify(error=str(e)), 400
         if len(df) > MAX_ROWS:
             return jsonify(error=f"1回のアップロードは{MAX_ROWS}行までです（{len(df)}行ありました）"), 400
 
-        results = [index.lookup(a) if str(a).strip() else ("", "空欄", "") for a in df[col]]
+        names = df[name_col] if name_col is not None else [""] * len(df)
+        results = [lookup_one(a, n) for a, n in zip(df[col], names)]
         zip_col = find_zip_column(df, exclude=col)
         if zip_col is None:
             pos = list(df.columns).index(col)
