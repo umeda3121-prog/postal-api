@@ -17,6 +17,7 @@
   GET  /lookup?address=東京都千代田区千代田1-1   → JSON で1件検索
   GET  /health
 """
+import bisect
 import io
 import os
 import re
@@ -297,7 +298,7 @@ class OfficeIndex:
         self.by_name = defaultdict(list)  # 正規化した会社名 -> [(住所キー, 番地キー, 郵便番号, 表示名)]
         self.all_zips = set()             # 事業所データに出てくる全番号（廃止分含む）
         self.by_zip = defaultdict(list)   # 郵便番号 -> [(都道府県, 市区町村+町域, 番地キー, 表示名)]
-        self.by_head = defaultdict(set)   # 名前の先頭2文字 -> {正規化した会社名}（前方一致用）
+        self._sorted_keys = None          # 前方一致用（初回検索時に作成）
         self.size = 0
         if not path or not os.path.exists(path):
             return
@@ -325,7 +326,6 @@ class OfficeIndex:
             self.by_name[key].append(
                 (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, disp, pobox)
             )
-            self.by_head[key[:2]].add(key)
             self.by_zip[zip7].append(self.by_name[key][-1][:3] + (disp,))
             self.size += 1
 
@@ -358,16 +358,19 @@ class OfficeIndex:
         out = list(self.by_name.get(key, []))
         if len(key) < 3:
             return out
-        for k in self.by_head.get(key[:2], ()):
-            if len(k) < 3 or k == key:
-                continue
-            if k.startswith(key):
-                extra = k[len(key):]
-            elif key.startswith(k):
-                extra = key[len(k):]
-            else:
-                continue
-            if BRANCH_SUFFIX.fullmatch(extra):
+        if self._sorted_keys is None:
+            self._sorted_keys = sorted(self.by_name)
+        # 登録名のほうが長い（奥村組 → 奥村組東北支店）：ソート済みの名前から二分探索
+        i = bisect.bisect_right(self._sorted_keys, key)
+        while i < len(self._sorted_keys) and self._sorted_keys[i].startswith(key):
+            k = self._sorted_keys[i]
+            if BRANCH_SUFFIX.fullmatch(k[len(key):]):
+                out.extend(self.by_name[k])
+            i += 1
+        # 入力のほうが長い（奥村組東北支店 → 奥村組）：入力の先頭部分を辞書で引く
+        for n in range(3, len(key)):
+            k = key[:n]
+            if k in self.by_name and BRANCH_SUFFIX.fullmatch(key[n:]):
                 out.extend(self.by_name[k])
         return out
 
