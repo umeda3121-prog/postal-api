@@ -18,6 +18,7 @@
   GET  /health
 """
 import bisect
+import csv
 import io
 import os
 import re
@@ -88,19 +89,19 @@ def parse_chome_ranges(note: str):
 # ---------------------------------------------------------------- 辞書構築
 class PostalIndex:
     def __init__(self, path: str):
-        cols = list(range(15))
-        df = pd.read_csv(path, header=None, names=cols, dtype=str, encoding="utf-8").fillna("")
-        df = self._merge_split_rows(df)
+        # pandas を使わず csv モジュールで読む（無料サーバーのメモリ節約）
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            rows = self._merge_split_rows([(r[2], r[6], r[7], r[8]) for r in csv.reader(f) if len(r) > 8])
 
         self.prefs = set()
         self.cities = defaultdict(set)          # pref -> {city}
         self.towns = defaultdict(list)          # (pref, city) -> [(town_norm, zip, chome_set)]
         self.city_default = {}                  # (pref, city) -> zip（以下に掲載がない場合）
 
-        self.all_zips = set(df[2])
+        self.all_zips = {r[0] for r in rows}
         bldg_raw = []
         self.buildings = defaultdict(list)      # (pref, city, 町域) -> [(ビル名, 階 or None, zip)]
-        for zip7, pref, city, town in zip(df[2], df[6], df[7], df[8]):
+        for zip7, pref, city, town in rows:
             pref_n, city_n = normalize(pref), normalize(city)
             self.prefs.add(pref_n)
             self.cities[pref_n].add(city_n)
@@ -133,28 +134,27 @@ class PostalIndex:
             town = next((t[0] for t in self.towns.get((p_, c_), []) if t[0] and full.startswith(t[0])
                          and len(full) > len(t[0])), "")
             self.buildings[(p_, c_, town)].append((full[len(town):], floor, z))
-        self.size = len(df)
+        self.size = len(rows)
 
     @staticmethod
-    def _merge_split_rows(df):
+    def _merge_split_rows(records):
         """KEN_ALL は町域名が長いと複数行に分割される（括弧が閉じない行が続く）ので結合する"""
-        rows, buf = [], None
-        for r in df.itertuples(index=False):
-            r = list(r)
+        out, buf = [], None
+        for r in records:
             if buf is not None:
-                buf[8] += r[8]
-                if ")" in unicodedata.normalize("NFKC", r[8]):
-                    rows.append(buf)
+                buf[3] += r[3]
+                if ")" in unicodedata.normalize("NFKC", r[3]):
+                    out.append(tuple(buf))
                     buf = None
                 continue
-            t = unicodedata.normalize("NFKC", r[8])
+            t = unicodedata.normalize("NFKC", r[3])
             if "(" in t and ")" not in t:
-                buf = r
+                buf = list(r)
             else:
-                rows.append(r)
+                out.append(r)
         if buf is not None:
-            rows.append(buf)
-        return pd.DataFrame(rows, columns=df.columns)
+            out.append(tuple(buf))
+        return out
 
     def lookup(self, address: str):
         """戻り値: (郵便番号, 判定, 照合した住所)"""
@@ -310,8 +310,9 @@ class OfficeIndex:
                 break
             except UnicodeDecodeError:
                 continue
-        df = pd.read_csv(io.StringIO(text), header=None, dtype=str).fillna("")
-        for r in df.itertuples(index=False):
+        for r in csv.reader(io.StringIO(text)):
+            if len(r) < 13:
+                continue
             name, pref, city, town, banchi, zip7, kind, fix = r[2], r[3], r[4], r[5], r[6], r[7], r[10], r[12]
             self.all_zips.add(zip7)
             if fix == "5":  # 廃止分は除外
