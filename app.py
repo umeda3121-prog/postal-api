@@ -231,37 +231,63 @@ UPLOAD_PAGE = """<!DOCTYPE html>
 <title>住所に郵便番号をつける</title>
 <style>
  body{font-family:system-ui,"Hiragino Sans","Noto Sans JP",sans-serif;max-width:560px;margin:40px auto;padding:0 20px;color:#222;line-height:1.7}
- h1{font-size:1.4rem} .box{border:2px dashed #aaa;border-radius:12px;padding:28px;text-align:center;background:#fafafa}
- input[type=text]{width:100%;padding:8px;box-sizing:border-box;margin-top:4px}
- button{margin-top:16px;padding:10px 28px;font-size:1rem;border:0;border-radius:8px;background:#c8102e;color:#fff;cursor:pointer}
- button:disabled{background:#999} #msg{margin-top:14px;min-height:1.5em} small{color:#666}
+ h1{font-size:1.4rem}
+ label.col{display:block;margin:18px 0 12px}
+ input[type=text]{width:100%;padding:8px;box-sizing:border-box;margin-top:4px;border:1px solid #bbb;border-radius:6px}
+ #drop{border:2px dashed #aaa;border-radius:14px;padding:44px 20px;text-align:center;background:#fafafa;cursor:pointer;transition:.15s}
+ #drop.over{border-color:#c8102e;background:#fff1f3}
+ #drop.busy{opacity:.6;pointer-events:none}
+ #drop .big{font-size:1.1rem;font-weight:600} #drop .sub{color:#666;font-size:.9rem}
+ #file{display:none} #msg{margin-top:14px;min-height:1.5em} #msg.err{color:#c8102e} small{color:#666}
 </style></head><body>
 <h1>住所リストに郵便番号をつける</h1>
 <p>CSV または Excel をアップロードすると、「郵便番号」「判定」列を追加した Excel が返ってきます。</p>
-<form id="f" class="box">
- <input type="file" name="file" accept=".csv,.xlsx,.xls" required><br><br>
- <label style="display:block;text-align:left">住所の列名（空欄なら自動検出）
-  <input type="text" name="column" placeholder="例：住所"></label>
- <button id="b">変換してダウンロード</button>
- <div id="msg"></div>
-</form>
+<label class="col">住所の列名（空欄なら自動検出）
+ <input type="text" id="column" placeholder="例：住所"></label>
+<div id="drop" role="button" tabindex="0">
+ <div class="big">ここにファイルをドラッグ＆ドロップ</div>
+ <div class="sub">またはクリックしてファイルを選択（.csv / .xlsx）</div>
+ <input type="file" id="file" accept=".csv,.xlsx,.xls">
+</div>
+<div id="msg"></div>
 <p><small>最大10MB・20,000行まで。データは日本郵便の郵便番号データを使用しています。アップロードしたファイルはサーバーに保存されません。</small></p>
 <script>
-document.getElementById('f').addEventListener('submit', async e => {
-  e.preventDefault();
-  const b = document.getElementById('b'), m = document.getElementById('msg');
-  b.disabled = true; m.textContent = '処理中…';
+const drop = document.getElementById('drop'), input = document.getElementById('file'), msg = document.getElementById('msg');
+const show = (t, err) => { msg.textContent = t; msg.className = err ? 'err' : ''; };
+
+drop.addEventListener('click', () => input.click());
+drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+input.addEventListener('change', () => { if (input.files[0]) convert(input.files[0]); input.value = ''; });
+
+['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => {
+  const files = e.dataTransfer.files;
+  if (!files.length) return;
+  if (files.length > 1) show('1つずつドロップしてください（最初のファイルを変換します）', true);
+  convert(files[0]);
+});
+// 枠の外にドロップしてもブラウザがファイルを開かないようにする
+['dragover', 'drop'].forEach(ev => window.addEventListener(ev, e => e.preventDefault()));
+
+async function convert(file) {
+  if (!/\\.(csv|xlsx|xls)$/i.test(file.name)) { show('CSV か Excel ファイルを選んでください', true); return; }
+  if (file.size > 10 * 1024 * 1024) { show('ファイルが大きすぎます（10MBまで）', true); return; }
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('column', document.getElementById('column').value);
+  drop.classList.add('busy'); show('「' + file.name + '」を変換中…');
   try {
-    const r = await fetch('/fill', {method:'POST', body:new FormData(e.target)});
-    if (!r.ok) { const j = await r.json().catch(()=>({})); throw new Error(j.error || ('エラー ' + r.status)); }
+    const r = await fetch('/fill', {method: 'POST', body: fd});
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || ('エラー ' + r.status)); }
     const blob = await r.blob();
     const cd = r.headers.get('Content-Disposition') || '';
-    const name = decodeURIComponent((cd.match(/filename\\*=UTF-8''([^;]+)/) || [,'郵便番号付き.xlsx'])[1]);
+    const name = decodeURIComponent((cd.match(/filename\\*=UTF-8''([^;]+)/) || [, '郵便番号付き.xlsx'])[1]);
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
-    m.textContent = 'ダウンロードしました';
-  } catch (err) { m.textContent = err.message; }
-  b.disabled = false;
-});
+    show('ダウンロードしました：' + name);
+  } catch (err) { show(err.message, true); }
+  drop.classList.remove('busy');
+}
 </script></body></html>"""
 
 
