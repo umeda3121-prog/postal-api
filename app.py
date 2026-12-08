@@ -511,7 +511,8 @@ const show = (t, err) => { msg.textContent = t; msg.className = err ? 'err' : ''
 
 drop.addEventListener('click', () => input.click());
 drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
-input.addEventListener('change', () => { if (input.files[0]) convert(input.files[0]); input.value = ''; });
+// スマホ（特にAndroid）では送信前に選択欄を空にするとファイルが読めなくなるので、変換が終わってから空にする
+input.addEventListener('change', async () => { if (input.files[0]) await convert(input.files[0]); input.value = ''; });
 
 ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
 ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove('over'); }));
@@ -527,8 +528,16 @@ drop.addEventListener('drop', e => {
 async function convert(file) {
   if (!/\\.(csv|xlsx|xls)$/i.test(file.name)) { show('CSV か Excel ファイルを選んでください', true); return; }
   if (file.size > 10 * 1024 * 1024) { show('ファイルが大きすぎます（10MBまで）', true); return; }
+  drop.classList.add('busy'); show('「' + file.name + '」を読み込み中…');
+  let data;
+  try {
+    data = await file.arrayBuffer();  // 先に端末からすべて読み込む（Googleドライブ上のファイルなども確実に送れる）
+  } catch (err) {
+    drop.classList.remove('busy');
+    show('ファイルを読み込めませんでした。端末に保存してから選び直してください。', true); return;
+  }
   const fd = new FormData();
-  fd.append('file', file);
+  fd.append('file', new Blob([data], {type: file.type || 'application/octet-stream'}), file.name);
   fd.append('column', document.getElementById('column').value);
   fd.append('name_column', document.getElementById('name_column').value);
   drop.classList.add('busy'); show('「' + file.name + '」を変換中…');
@@ -540,7 +549,11 @@ async function convert(file) {
     const name = decodeURIComponent((cd.match(/filename\\*=UTF-8''([^;]+)/) || [, '郵便番号付き.xlsx'])[1]);
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
     show('ダウンロードしました：' + name);
-  } catch (err) { show(err.message, true); }
+  } catch (err) {
+    show(err.message === 'Failed to fetch' || err.name === 'TypeError'
+      ? 'サーバーにつながりませんでした。1分ほど待ってからもう一度お試しください（サーバーが起動中の場合があります）。'
+      : err.message, true);
+  }
   drop.classList.remove('busy');
 }
 </script></body></html>"""
