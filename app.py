@@ -546,7 +546,7 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
                     statuses.append(status)
                 elif not z or status.startswith("要確認") or status == "市区町村のみ一致":
                     new_zips.append(existing)
-                    statuses.append("既存値のまま")
+                    statuses.append("照合不可")
                 elif cur == z:
                     new_zips.append(existing)
                     statuses.append("既存値と一致")
