@@ -594,6 +594,35 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
                     for b, f, zz in bs if zz == z]
         return jsonify(zip=fmt(z), office_entries=office, address_entries=general)
 
+    @app.get("/debug/raw")
+    def debug_raw():
+        """取り込んだCSVファイルの生の行を検索する（例: /debug/raw?q=9838622 や ?q=ユアテック）"""
+        q = request.args.get("q", "").strip()
+        out = {}
+        for label, path in (("jigyosyo", office_path), ("ken_all", index_path)):
+            info = {"path": path, "exists": bool(path) and os.path.exists(path)}
+            if info["exists"]:
+                with open(path, "rb") as f:
+                    raw = f.read()
+                info["bytes"] = len(raw)
+                for enc in ("utf-8-sig", "cp932"):
+                    try:
+                        text = raw.decode(enc)
+                        info["encoding"] = enc
+                        break
+                    except UnicodeDecodeError:
+                        text = raw.decode("utf-8", "replace")
+                        info["encoding"] = "unknown"
+                lines = text.splitlines()
+                info["lines"] = len(lines)
+                info["first_lines"] = lines[:3]
+                if q:
+                    qs = {q, q.replace("-", ""), unicodedata.normalize("NFKC", q)}
+                    info["matches"] = [l for l in lines if any(x and x in l for x in qs)][:50]
+            out[label] = info
+        out["office_records_loaded"] = offices.size
+        return jsonify(out)
+
     @app.post("/fill")
     def fill():
         if "file" not in request.files:
