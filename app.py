@@ -96,6 +96,7 @@ class PostalIndex:
         self.towns = defaultdict(list)          # (pref, city) -> [(town_norm, zip, chome_set)]
         self.city_default = {}                  # (pref, city) -> zip（以下に掲載がない場合）
 
+        self.all_zips = set(df[2])
         bldg_raw = []
         self.buildings = defaultdict(list)      # (pref, city, 町域) -> [(ビル名, 階 or None, zip)]
         for zip7, pref, city, town in zip(df[2], df[6], df[7], df[8]):
@@ -294,6 +295,7 @@ class OfficeIndex:
 
     def __init__(self, path: str):
         self.by_name = defaultdict(list)  # 正規化した会社名 -> [(住所キー, 番地キー, 郵便番号, 表示名)]
+        self.all_zips = set()             # 事業所データに出てくる全番号（廃止分含む）
         self.by_zip = defaultdict(list)   # 郵便番号 -> [(都道府県, 市区町村+町域, 番地キー, 表示名)]
         self.by_head = defaultdict(set)   # 名前の先頭2文字 -> {正規化した会社名}（前方一致用）
         self.size = 0
@@ -310,17 +312,21 @@ class OfficeIndex:
         df = pd.read_csv(io.StringIO(text), header=None, dtype=str).fillna("")
         for r in df.itertuples(index=False):
             name, pref, city, town, banchi, zip7, kind, fix = r[2], r[3], r[4], r[5], r[6], r[7], r[10], r[12]
-            if kind == "1" or fix == "5":  # 私書箱・廃止分は除外
+            self.all_zips.add(zip7)
+            if fix == "5":  # 廃止分は除外
                 continue
             key = normalize_name(name)
             if not key:
                 continue
             town = PAREN.sub("", town)
+            pobox = kind == "1"  # 私書箱の番号（番地欄の括弧内に「〇〇郵便局私書箱第N号」）
+            banchi = re.sub(r"[（(].*?[）)]", "", banchi)
+            disp = name + ("・私書箱" if pobox else "")
             self.by_name[key].append(
-                (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, name)
+                (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, disp, pobox)
             )
             self.by_head[key[:2]].add(key)
-            self.by_zip[zip7].append(self.by_name[key][-1][:3] + (name,))
+            self.by_zip[zip7].append(self.by_name[key][-1][:3] + (disp,))
             self.size += 1
 
     @staticmethod
@@ -379,9 +385,11 @@ class OfficeIndex:
             rk = self._address_fits(e, address)  # 住所が違う・番地が食い違う → 対象外
             if rk is None:
                 continue
-            hits.append((e[2], e[3], e[4], rk))
+            hits.append((e[2], e[3], e[4], rk, e[5]))
         if not hits:
             return None
+        if any(not h[4] for h in hits):  # 通常の個別番号があれば私書箱より優先
+            hits = [h for h in hits if not h[4]]
         zips = sorted({h[1] for h in hits})
         if len(zips) == 1:
             return zips[0], f"企業郵便番号（{hits[0][2]}）", hits[0][2]
@@ -667,6 +675,9 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
                 elif status.startswith("企業郵便番号") and index.lookup(addr)[0] == cur:
                     new_zips.append(existing)
                     statuses.append(f"既存値は一般の郵便番号（企業郵便番号は {fmt(z)}）")
+                elif cur not in index.all_zips and cur not in offices.all_zips:
+                    new_zips.append(existing)
+                    statuses.append(f"要確認（既存値は日本郵便のデータにない番号。住所からは {fmt(z)}）")
                 else:
                     new_zips.append(existing)
                     statuses.append(f"既存値と不一致（住所からは {fmt(z)}）")
