@@ -62,6 +62,7 @@ def normalize(s: str) -> str:
 
 
 PAREN = re.compile(r"[（(](.*)[）)]")
+BLDG_FLOOR = re.compile(r"\d+階|地階・階層不明")
 
 
 def parse_chome_ranges(note: str):
@@ -95,6 +96,8 @@ class PostalIndex:
         self.towns = defaultdict(list)          # (pref, city) -> [(town_norm, zip, chome_set)]
         self.city_default = {}                  # (pref, city) -> zip（以下に掲載がない場合）
 
+        bldg_raw = []
+        self.buildings = defaultdict(list)      # (pref, city, 町域) -> [(ビル名, 階 or None, zip)]
         for zip7, pref, city, town in zip(df[2], df[6], df[7], df[8]):
             pref_n, city_n = normalize(pref), normalize(city)
             self.prefs.add(pref_n)
@@ -110,6 +113,12 @@ class PostalIndex:
                     continue
             chome = None
             m = PAREN.search(town)
+            if m and BLDG_FLOOR.fullmatch(unicodedata.normalize("NFKC", m.group(1))):
+                # 高層ビルの階ごとの番号（例: 西新宿新宿センタービル（６階）／（地階・階層不明））
+                fm = re.match(r"(\d+)階", unicodedata.normalize("NFKC", m.group(1)))
+                bldg_raw.append((pref_n, city_n, normalize(PAREN.sub("", town)),
+                                 int(fm.group(1)) if fm else None, zip7))
+                continue
             if m:
                 chome = parse_chome_ranges(m.group(1))
                 town = PAREN.sub("", town)
@@ -117,6 +126,11 @@ class PostalIndex:
 
         for key in self.towns:  # 長い町域名から先に照合
             self.towns[key].sort(key=lambda t: -len(t[0]))
+        # ビル名を「町域」と「ビル名」に分ける（西新宿新宿センタービル → 西新宿 + 新宿センタービル）
+        for p_, c_, full, floor, z in bldg_raw:
+            town = next((t[0] for t in self.towns.get((p_, c_), []) if t[0] and full.startswith(t[0])
+                         and len(full) > len(t[0])), "")
+            self.buildings[(p_, c_, town)].append((full[len(town):], floor, z))
         self.size = len(df)
 
     @staticmethod
@@ -194,6 +208,24 @@ class PostalIndex:
             return zips[0], found[0][1] + "(区を補完)", found[0][2]
         return zips[0], f"要確認(区の省略で候補複数: {' / '.join(fmt(z) for z in zips)})", found[0][2]
 
+    def _match_building(self, p, c, tname, after):
+        """住所にビル名が書かれていれば、そのビル・階の郵便番号を返す"""
+        for bname, floor, _ in sorted(self.buildings.get((p, c, tname), []), key=lambda x: -len(x[0])):
+            i = after.find(bname)
+            if i < 0:
+                continue
+            tail = after[i + len(bname):]
+            fm = re.match(r"-?(\d+)(?:階|F|f)", tail)
+            entries = [e for e in self.buildings[(p, c, tname)] if e[0] == bname]
+            if fm:
+                z = [e[2] for e in entries if e[1] == int(fm.group(1))]
+                if z:
+                    return z[0], f"一致(ビル: {bname} {fm.group(1)}階)", p + c + tname + bname
+            z = [e[2] for e in entries if e[1] is None]
+            if z:
+                return z[0], f"要確認(ビル: {bname}・階が不明)", p + c + tname + bname
+        return None
+
     def _match_town(self, p, c, rest):
         towns = self.towns.get((p, c), [])
         matched = [t for t in towns if t[0] and rest.startswith(t[0])]
@@ -202,6 +234,9 @@ class PostalIndex:
         best_len = len(matched[0][0])
         matched = [t for t in matched if len(t[0]) == best_len]
         tname = matched[0][0]
+        b = self._match_building(p, c, tname, rest[len(tname):])
+        if b:
+            return b
         zips = sorted({t[1] for t in matched})
         if len(zips) == 1:
             return zips[0], "一致", p + c + tname
@@ -531,6 +566,20 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
             return jsonify(error="address を指定してください"), 400
         z, status, matched = lookup_one(addr, request.args.get("name", ""))
         return jsonify(address=addr, postal_code=fmt(z), status=status, matched=matched)
+
+    @app.get("/debug/office")
+    def debug_office():
+        """事業所データの登録内容を確認する（例: /debug/office?name=ユアテック）"""
+        name = request.args.get("name", "")
+        key = normalize_name(name)
+        out = []
+        for k, entries in offices.by_name.items():
+            if key and key in k:
+                for e in entries:
+                    out.append({"name": e[4], "pref": e[0], "city_town": e[1], "banchi": e[2], "zip": e[3]})
+            if len(out) >= 30:
+                break
+        return jsonify(query=name, normalized=key, count=len(out), entries=out)
 
     @app.post("/fill")
     def fill():
