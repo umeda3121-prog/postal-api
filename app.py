@@ -223,6 +223,27 @@ def detect_column(df, requested):
     raise ValueError(f"住所の列が判別できません。column パラメータで指定してください。列: {list(df.columns)}")
 
 
+ZIP_COL_NAMES = {"郵便番号", "〒", "郵便", "zip", "zipcode", "zip_code", "postal_code", "postcode", "postalcode"}
+
+
+def find_zip_column(df, exclude=None):
+    for c in df.columns:
+        if c == exclude:
+            continue
+        key = unicodedata.normalize("NFKC", str(c)).strip().lower().replace(" ", "")
+        if key in ZIP_COL_NAMES or key.startswith("郵便番号"):
+            return c
+    return None
+
+
+def clean_zip(v) -> str:
+    """'〒100-0001' '1000001' '600042'(Excelで先頭0が消えた) → '1000001'。郵便番号でなければ ''"""
+    d = re.sub(r"\D", "", unicodedata.normalize("NFKC", str(v)))
+    if len(d) == 6:
+        d = "0" + d
+    return d if len(d) == 7 else ""
+
+
 MAX_ROWS = int(os.environ.get("MAX_ROWS", 20000))
 
 UPLOAD_PAGE = """<!DOCTYPE html>
@@ -330,9 +351,30 @@ def create_app(index_path=KEN_ALL_PATH):
             return jsonify(error=f"1回のアップロードは{MAX_ROWS}行までです（{len(df)}行ありました）"), 400
 
         results = [index.lookup(a) if str(a).strip() else ("", "空欄", "") for a in df[col]]
-        pos = list(df.columns).index(col)
-        df.insert(pos, "郵便番号", [fmt(r[0]) for r in results])
-        df["判定"] = [r[1] for r in results]
+        zip_col = find_zip_column(df, exclude=col)
+        if zip_col is None:
+            pos = list(df.columns).index(col)
+            df.insert(pos, "郵便番号", [fmt(r[0]) for r in results])
+            df["判定"] = [r[1] for r in results]
+        else:
+            # 既存の郵便番号列：空欄だけ埋め、入っている値は住所と照合する
+            new_zips, statuses = [], []
+            for existing, (z, status, _) in zip(df[zip_col], results):
+                cur = clean_zip(existing)
+                if not cur:
+                    new_zips.append(fmt(z))
+                    statuses.append(status)
+                elif not z or status.startswith("要確認") or status == "市区町村のみ一致":
+                    new_zips.append(existing)
+                    statuses.append("既存値のまま")
+                elif cur == z:
+                    new_zips.append(existing)
+                    statuses.append("既存値と一致")
+                else:
+                    new_zips.append(existing)
+                    statuses.append(f"既存値と不一致（住所からは {fmt(z)}）")
+            df[zip_col] = new_zips
+            df["判定"] = statuses
 
         out_kind = (request.form.get("format") or request.args.get("format") or "xlsx").lower()
         base = os.path.splitext(fs.filename or "addresses")[0]
