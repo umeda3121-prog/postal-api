@@ -346,13 +346,12 @@ class OfficeIndex:
         return None
 
     def _name_candidates(self, name):
-        """完全一致 → なければ前方一致（「〇〇銀行」と「〇〇銀行本店」、「〇〇」と「〇〇東京支店」など）"""
+        """完全一致に加えて、支店・本店などの違いだけの登録もすべて候補にする
+        （「奥村組」→「奥村組」「奥村組東北支店」「奥村組大阪本社」…。どれかは住所で絞り込む）"""
         key = normalize_name(name)
-        if key in self.by_name:
-            return self.by_name[key]
+        out = list(self.by_name.get(key, []))
         if len(key) < 3:
-            return []
-        out = []
+            return out
         for k in self.by_head.get(key[:2], ()):
             if len(k) < 3 or k == key:
                 continue
@@ -362,7 +361,7 @@ class OfficeIndex:
                 extra = key[len(k):]
             else:
                 continue
-            if BRANCH_SUFFIX.fullmatch(extra):  # 違いが「本店」「渋谷支店」などだけなら同じ会社
+            if BRANCH_SUFFIX.fullmatch(extra):
                 out.extend(self.by_name[k])
         return out
 
@@ -571,15 +570,18 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
     def debug_office():
         """事業所データの登録内容を確認する（例: /debug/office?name=ユアテック）"""
         name = request.args.get("name", "")
+        pref = normalize(request.args.get("pref", ""))
         key = normalize_name(name)
         out = []
-        for k, entries in offices.by_name.items():
-            if key and key in k:
-                for e in entries:
-                    out.append({"name": e[4], "pref": e[0], "city_town": e[1], "banchi": e[2], "zip": e[3]})
-            if len(out) >= 30:
-                break
-        return jsonify(query=name, normalized=key, count=len(out), entries=out)
+        if key:
+            for k, entries in offices.by_name.items():
+                if key in k:
+                    for e in entries:
+                        if pref and not e[0].startswith(pref):
+                            continue
+                        out.append({"name": e[4], "pref": e[0], "city_town": e[1], "banchi": e[2], "zip": e[3]})
+        out.sort(key=lambda x: (x["pref"], x["city_town"]))
+        return jsonify(query=name, pref=pref, count=len(out), entries=out[:500])
 
     @app.post("/fill")
     def fill():
