@@ -583,6 +583,17 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
         out.sort(key=lambda x: (x["pref"], x["city_town"]))
         return jsonify(query=name, pref=pref, count=len(out), entries=out[:500])
 
+    @app.get("/debug/zip")
+    def debug_zip():
+        """郵便番号から登録内容を確認する（例: /debug/zip?zip=983-8622）"""
+        z = clean_zip(request.args.get("zip", ""))
+        office = [{"name": e[3], "pref": e[0], "city_town": e[1], "banchi": e[2]} for e in offices.by_zip.get(z, [])]
+        general = [f"{p}{c}{t[0]}" for (p, c), ts in index.towns.items() for t in ts if t[1] == z]
+        general += [f"{p}{c}（以下に掲載がない場合）" for (p, c), zz in index.city_default.items() if zz == z]
+        general += [f"{p}{c}{t}{b}（{f or '地階・階層不明'}階）" for (p, c, t), bs in index.buildings.items()
+                    for b, f, zz in bs if zz == z]
+        return jsonify(zip=fmt(z), office_entries=office, address_entries=general)
+
     @app.post("/fill")
     def fill():
         if "file" not in request.files:
