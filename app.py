@@ -259,6 +259,7 @@ class OfficeIndex:
 
     def __init__(self, path: str):
         self.by_name = defaultdict(list)  # 正規化した会社名 -> [(住所キー, 番地キー, 郵便番号, 表示名)]
+        self.by_zip = defaultdict(list)   # 郵便番号 -> [(都道府県, 市区町村+町域, 番地キー, 表示名)]
         self.by_head = defaultdict(set)   # 名前の先頭2文字 -> {正規化した会社名}（前方一致用）
         self.size = 0
         if not path or not os.path.exists(path):
@@ -284,7 +285,30 @@ class OfficeIndex:
                 (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, name)
             )
             self.by_head[key[:2]].add(key)
+            self.by_zip[zip7].append(self.by_name[key][-1][:3] + (name,))
             self.size += 1
+
+    @staticmethod
+    def _address_fits(entry, address):
+        pref, city_town, banchi = entry[0], entry[1], entry[2]
+        a = re.sub(r"^〒?\d{3}-?\d{4}", "", normalize(address))
+        if a.startswith(pref + city_town):
+            rest = a[len(pref + city_town):]
+        elif a.startswith(city_town):
+            rest = a[len(city_town):]
+        else:
+            return None
+        rk = banchi_key(rest)
+        if banchi and re.match(r"\d", rk) and not (rk.startswith(banchi) or banchi.startswith(rk)):
+            return None
+        return rk
+
+    def verify_zip(self, zip7, address):
+        """既存の郵便番号が、この住所の企業郵便番号として登録されていれば登録名を返す"""
+        for e in self.by_zip.get(zip7, ()):
+            if self._address_fits(e, address) is not None:
+                return e[3]
+        return None
 
     def _name_candidates(self, name):
         """完全一致 → なければ前方一致（「〇〇銀行」と「〇〇銀行本店」、「〇〇」と「〇〇東京支店」など）"""
@@ -317,18 +341,11 @@ class OfficeIndex:
         a = normalize(address)
         a = re.sub(r"^〒?\d{3}-?\d{4}", "", a)
         hits = []
-        for pref, city_town, banchi, z, disp in entries:
-            if a.startswith(pref + city_town):
-                rest = a[len(pref + city_town):]
-            elif a.startswith(city_town):
-                rest = a[len(city_town):]
-            else:
+        for e in entries:
+            rk = self._address_fits(e, address)  # 住所が違う・番地が食い違う → 対象外
+            if rk is None:
                 continue
-            rk = banchi_key(rest)
-            # 番地が両方にあって食い違う → 別の建物なので対象外
-            if banchi and re.match(r"\d", rk) and not (rk.startswith(banchi) or banchi.startswith(rk)):
-                continue
-            hits.append((banchi, z, disp, rk))
+            hits.append((e[2], e[3], e[4], rk))
         if not hits:
             return None
         zips = sorted({h[1] for h in hits})
@@ -343,7 +360,8 @@ class OfficeIndex:
         return zips[0], f"要確認(企業郵便番号の候補: {' / '.join(fmt(z) for z in zips)})", hits[0][2]
 
 
-NAME_COL_KEYS = ["会社名", "企業名", "法人名", "社名", "事業所名", "団体名", "名称", "宛名", "名前", "氏名",
+NAME_COL_KEYS = ["会社名", "企業名", "法人名", "社名", "事業所名", "団体名", "取引先", "得意先", "顧客名", "送付先",
+                 "名称", "宛名", "名前", "氏名",
                  "company", "name"]
 
 
@@ -539,9 +557,13 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
         else:
             # 既存の郵便番号列：空欄だけ埋め、入っている値は住所と照合する
             new_zips, statuses = [], []
-            for existing, (z, status, _) in zip(df[zip_col], results):
+            for existing, addr, (z, status, _) in zip(df[zip_col], df[col], results):
                 cur = clean_zip(existing)
-                if not cur:
+                office = offices.verify_zip(cur, addr) if cur and cur != z else None
+                if office:
+                    new_zips.append(existing)
+                    statuses.append(f"既存値と一致（企業郵便番号: {office}）")
+                elif not cur:
                     new_zips.append(fmt(z))
                     statuses.append(status)
                 elif not z or status.startswith("要確認") or status == "市区町村のみ一致":
@@ -549,7 +571,11 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
                     statuses.append("照合不可")
                 elif cur == z:
                     new_zips.append(existing)
-                    statuses.append("既存値と一致")
+                    m = re.match(r"企業郵便番号（(.*)）$", status)
+                    statuses.append(f"既存値と一致（企業郵便番号: {m.group(1)}）" if m else "既存値と一致")
+                elif status.startswith("企業郵便番号") and index.lookup(addr)[0] == cur:
+                    new_zips.append(existing)
+                    statuses.append(f"既存値は一般の郵便番号（企業郵便番号は {fmt(z)}）")
                 else:
                     new_zips.append(existing)
                     statuses.append(f"既存値と不一致（住所からは {fmt(z)}）")
