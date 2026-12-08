@@ -301,14 +301,14 @@ class OfficeIndex:
             return None
         zips = sorted({h[1] for h in hits})
         if len(zips) == 1:
-            return zips[0], "一致(事業所)", hits[0][2]
+            return zips[0], f"企業郵便番号（{hits[0][2]}）", hits[0][2]
         # 同じ会社・同じ町に複数の番号 → 番地で絞り込む
         exact = sorted({h[1] for h in hits if h[0] and h[3].startswith(h[0])})
         if len(exact) == 1:
-            return exact[0], "一致(事業所)", hits[0][2]
+            return exact[0], f"企業郵便番号（{hits[0][2]}）", hits[0][2]
         if hits[0][3] and re.match(r"\d", hits[0][3]):
             return None  # 番地まで書かれているのにどの事業所とも合わない → 一般の郵便番号へ
-        return zips[0], f"要確認(事業所の候補: {' / '.join(fmt(z) for z in zips)})", hits[0][2]
+        return zips[0], f"要確認(企業郵便番号の候補: {' / '.join(fmt(z) for z in zips)})", hits[0][2]
 
 
 NAME_COL_KEYS = ["会社名", "企業名", "法人名", "社名", "事業所名", "団体名", "名称", "宛名", "名前", "氏名",
