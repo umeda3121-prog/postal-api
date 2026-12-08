@@ -249,11 +249,17 @@ def banchi_key(s: str) -> str:
     return s
 
 
+BRANCH_SUFFIX = re.compile(
+    r".{0,10}?(本店|本社|支店|支社|営業所|営業部|事業所|事務所|出張所|工場|製作所|研究所|センター|"
+    r"本部|支部|分室|店|館|病院|キャンパス)")
+
+
 class OfficeIndex:
     """日本郵便「大口事業所等個別番号データ」(jigyosyo.csv)。会社名＋住所の両方が一致したときだけ使う"""
 
     def __init__(self, path: str):
         self.by_name = defaultdict(list)  # 正規化した会社名 -> [(住所キー, 番地キー, 郵便番号, 表示名)]
+        self.by_head = defaultdict(set)   # 名前の先頭2文字 -> {正規化した会社名}（前方一致用）
         self.size = 0
         if not path or not os.path.exists(path):
             return
@@ -277,13 +283,35 @@ class OfficeIndex:
             self.by_name[key].append(
                 (normalize(pref), normalize(city) + normalize(town), banchi_key(banchi), zip7, name)
             )
+            self.by_head[key[:2]].add(key)
             self.size += 1
+
+    def _name_candidates(self, name):
+        """完全一致 → なければ前方一致（「〇〇銀行」と「〇〇銀行本店」、「〇〇」と「〇〇東京支店」など）"""
+        key = normalize_name(name)
+        if key in self.by_name:
+            return self.by_name[key]
+        if len(key) < 3:
+            return []
+        out = []
+        for k in self.by_head.get(key[:2], ()):
+            if len(k) < 3 or k == key:
+                continue
+            if k.startswith(key):
+                extra = k[len(key):]
+            elif key.startswith(k):
+                extra = key[len(k):]
+            else:
+                continue
+            if BRANCH_SUFFIX.fullmatch(extra):  # 違いが「本店」「渋谷支店」などだけなら同じ会社
+                out.extend(self.by_name[k])
+        return out
 
     def lookup(self, name: str, address: str):
         """戻り値: (郵便番号, 判定, 照合した事業所名) または None"""
         if not self.size or not str(name).strip() or not str(address).strip():
             return None
-        entries = self.by_name.get(normalize_name(name))
+        entries = self._name_candidates(name)
         if not entries:
             return None
         a = normalize(address)
@@ -296,7 +324,11 @@ class OfficeIndex:
                 rest = a[len(city_town):]
             else:
                 continue
-            hits.append((banchi, z, disp, banchi_key(rest)))
+            rk = banchi_key(rest)
+            # 番地が両方にあって食い違う → 別の建物なので対象外
+            if banchi and re.match(r"\d", rk) and not (rk.startswith(banchi) or banchi.startswith(rk)):
+                continue
+            hits.append((banchi, z, disp, rk))
         if not hits:
             return None
         zips = sorted({h[1] for h in hits})
