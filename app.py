@@ -1,0 +1,275 @@
+"""住所リスト → 郵便番号付与 API
+
+使い方:
+  1. 日本郵便「住所の郵便番号（1レコード1行、UTF-8形式）」utf_ken_all.zip を
+     https://www.post.japanpost.jp/zipcode/dl/utf-zip.html から取得し、
+     展開した utf_ken_all.csv をこのファイルと同じフォルダに置く
+     （別の場所なら環境変数 KEN_ALL_PATH で指定）
+  2. pip install flask pandas openpyxl
+  3. python app.py   → http://localhost:8000
+
+エンドポイント:
+  POST /fill   multipart/form-data
+      file    : CSV(UTF-8 / Shift_JIS) または Excel(.xlsx)
+      column  : 住所の列名（省略時は「住所」を含む列を自動検出）
+      format  : csv | xlsx（省略時はアップロードと同じ形式）
+    → 「郵便番号」「判定」列を追加したファイルを返す
+  GET  /lookup?address=東京都千代田区千代田1-1   → JSON で1件検索
+  GET  /health
+"""
+import io
+import os
+import re
+import unicodedata
+from collections import defaultdict
+
+import pandas as pd
+from flask import Flask, jsonify, request, send_file
+
+KEN_ALL_PATH = os.environ.get(
+    "KEN_ALL_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "utf_ken_all.csv")
+)
+
+# ---------------------------------------------------------------- 正規化
+KANJI_NUM = {"〇": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+
+
+def kanji_to_int(s: str) -> int:
+    """'二十三' -> 23 程度の簡易変換（丁目・番地レベルで十分）"""
+    total, cur = 0, 0
+    for ch in s:
+        if ch in KANJI_NUM:
+            cur = KANJI_NUM[ch]
+        elif ch == "十":
+            total += (cur or 1) * 10
+            cur = 0
+        elif ch == "百":
+            total += (cur or 1) * 100
+            cur = 0
+    return total + cur
+
+
+def normalize(s: str) -> str:
+    s = unicodedata.normalize("NFKC", str(s))
+    s = re.sub(r"\s+", "", s)
+    s = s.replace("ヶ", "ケ").replace("ヵ", "ケ").replace("之", "ノ")
+    s = re.sub(r"[‐‑‒–—―−]", "-", s)  # 長音「ー」はカタカナ地名に使われるので変換しない
+    # 漢数字＋丁目 → 算用数字
+    s = re.sub(r"([〇一二三四五六七八九十百]+)丁目", lambda m: f"{kanji_to_int(m.group(1))}丁目", s)
+    return s
+
+
+PAREN = re.compile(r"[（(](.*)[）)]")
+
+
+def parse_chome_ranges(note: str):
+    """町域の括弧内 '１～１９丁目' '１丁目、３丁目' などから丁目の集合を返す。読めなければ None"""
+    note = unicodedata.normalize("NFKC", note)
+    if "丁目" not in note:
+        return None
+    nums = set()
+    for part in re.split(r"[、,]", note):
+        m = re.fullmatch(r"(\d+)[~〜～](\d+)丁目", part)
+        if m:
+            nums.update(range(int(m.group(1)), int(m.group(2)) + 1))
+            continue
+        m = re.fullmatch(r"(\d+)丁目", part)
+        if m:
+            nums.add(int(m.group(1)))
+            continue
+        return None  # 番地指定など複雑な条件は丁目判定しない
+    return nums or None
+
+
+# ---------------------------------------------------------------- 辞書構築
+class PostalIndex:
+    def __init__(self, path: str):
+        cols = list(range(15))
+        df = pd.read_csv(path, header=None, names=cols, dtype=str, encoding="utf-8").fillna("")
+        df = self._merge_split_rows(df)
+
+        self.prefs = set()
+        self.cities = defaultdict(set)          # pref -> {city}
+        self.towns = defaultdict(list)          # (pref, city) -> [(town_norm, zip, chome_set)]
+        self.city_default = {}                  # (pref, city) -> zip（以下に掲載がない場合）
+
+        for zip7, pref, city, town in zip(df[2], df[6], df[7], df[8]):
+            pref_n, city_n = normalize(pref), normalize(city)
+            self.prefs.add(pref_n)
+            self.cities[pref_n].add(city_n)
+            if town == "以下に掲載がない場合":
+                self.city_default[(pref_n, city_n)] = zip7
+                continue
+            if re.search(r"の次に番地がくる場合|一円$", town):
+                base = re.sub(r"の次に番地がくる場合|一円$", "", town)
+                town = base if base != city else ""
+                if not town:
+                    self.city_default.setdefault((pref_n, city_n), zip7)
+                    continue
+            chome = None
+            m = PAREN.search(town)
+            if m:
+                chome = parse_chome_ranges(m.group(1))
+                town = PAREN.sub("", town)
+            self.towns[(pref_n, city_n)].append((normalize(town), zip7, chome))
+
+        for key in self.towns:  # 長い町域名から先に照合
+            self.towns[key].sort(key=lambda t: -len(t[0]))
+        self.size = len(df)
+
+    @staticmethod
+    def _merge_split_rows(df):
+        """KEN_ALL は町域名が長いと複数行に分割される（括弧が閉じない行が続く）ので結合する"""
+        rows, buf = [], None
+        for r in df.itertuples(index=False):
+            r = list(r)
+            if buf is not None:
+                buf[8] += r[8]
+                if ")" in unicodedata.normalize("NFKC", r[8]):
+                    rows.append(buf)
+                    buf = None
+                continue
+            t = unicodedata.normalize("NFKC", r[8])
+            if "(" in t and ")" not in t:
+                buf = r
+            else:
+                rows.append(r)
+        if buf is not None:
+            rows.append(buf)
+        return pd.DataFrame(rows, columns=df.columns)
+
+    def lookup(self, address: str):
+        """戻り値: (郵便番号, 判定, 照合した住所)"""
+        a = normalize(address)
+        a = re.sub(r"^〒?\d{3}-?\d{4}", "", a)  # 先頭に既存の郵便番号があれば除去
+
+        pref = next((p for p in self.prefs if a.startswith(p)), None)
+        if pref:
+            rest = a[len(pref):]
+            candidates = [pref]
+        else:  # 都道府県が省略されている場合
+            rest = a
+            candidates = list(self.prefs)
+
+        hits = []
+        for p in candidates:
+            for c in self.cities[p]:
+                if rest.startswith(c):
+                    hits.append((p, c))
+        if not hits:
+            return "", "見つからず", ""
+        # 最長一致の市区町村（「市＋区」を優先）
+        maxlen = max(len(c) for _, c in hits)
+        hits = [h for h in hits if len(h[1]) == maxlen]
+        if len(hits) > 1:
+            return "", "要確認(都道府県なしで市区町村が複数)", ""
+        p, c = hits[0]
+        rest = rest[len(c):]
+
+        towns = self.towns.get((p, c), [])
+        matched = [t for t in towns if t[0] and rest.startswith(t[0])]
+        if matched:
+            best_len = len(matched[0][0])
+            matched = [t for t in matched if len(t[0]) == best_len]
+            tname = matched[0][0]
+            zips = sorted({t[1] for t in matched})
+            if len(zips) == 1:
+                return zips[0], "一致", p + c + tname
+            # 丁目で絞り込み
+            m = re.match(r"(\d+)(?:丁目|-|$)", rest[len(tname):])
+            if m:
+                n = int(m.group(1))
+                z = sorted({t[1] for t in matched if t[2] and n in t[2]})
+                if len(z) == 1:
+                    return z[0], "一致(丁目判定)", p + c + tname
+            plain = sorted({t[1] for t in matched if t[2] is None})
+            if len(plain) == 1:
+                return plain[0], "要確認(候補複数)", p + c + tname
+            return zips[0], f"要確認(候補: {' / '.join(zips)})", p + c + tname
+
+        if (p, c) in self.city_default:
+            return self.city_default[(p, c)], "市区町村のみ一致", p + c
+        return "", "町域が見つからず", p + c
+
+
+def fmt(z: str) -> str:
+    return f"{z[:3]}-{z[3:]}" if len(z) == 7 else z
+
+
+# ---------------------------------------------------------------- 入出力
+def read_table(fs):
+    name = (fs.filename or "").lower()
+    data = fs.read()
+    if name.endswith((".xlsx", ".xlsm", ".xls")):
+        return pd.read_excel(io.BytesIO(data), dtype=str).fillna(""), "xlsx"
+    for enc in ("utf-8-sig", "cp932"):
+        try:
+            return pd.read_csv(io.BytesIO(data), dtype=str, encoding=enc).fillna(""), "csv"
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("CSVの文字コードを判定できませんでした（UTF-8 か Shift_JIS にしてください）")
+
+
+def detect_column(df, requested):
+    if requested:
+        if requested not in df.columns:
+            raise ValueError(f"列 '{requested}' がありません。列: {list(df.columns)}")
+        return requested
+    for c in df.columns:
+        if "住所" in str(c) or str(c).lower() in ("address", "addr"):
+            return c
+    if len(df.columns) == 1:
+        return df.columns[0]
+    raise ValueError(f"住所の列が判別できません。column パラメータで指定してください。列: {list(df.columns)}")
+
+
+def create_app(index_path=KEN_ALL_PATH):
+    app = Flask(__name__)
+    app.config["MAX_CONTENT_LENGTH"] = 50 * 1024 * 1024
+    index = PostalIndex(index_path)
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok", "records": index.size}
+
+    @app.get("/lookup")
+    def lookup():
+        addr = request.args.get("address", "")
+        if not addr:
+            return jsonify(error="address を指定してください"), 400
+        z, status, matched = index.lookup(addr)
+        return jsonify(address=addr, postal_code=fmt(z), status=status, matched=matched)
+
+    @app.post("/fill")
+    def fill():
+        if "file" not in request.files:
+            return jsonify(error="file を multipart/form-data で送ってください"), 400
+        fs = request.files["file"]
+        try:
+            df, kind = read_table(fs)
+            col = detect_column(df, request.form.get("column") or request.args.get("column"))
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+
+        results = [index.lookup(a) if str(a).strip() else ("", "空欄", "") for a in df[col]]
+        pos = list(df.columns).index(col)
+        df.insert(pos, "郵便番号", [fmt(r[0]) for r in results])
+        df["判定"] = [r[1] for r in results]
+
+        out_kind = (request.form.get("format") or request.args.get("format") or kind).lower()
+        base = os.path.splitext(fs.filename or "addresses")[0]
+        buf = io.BytesIO()
+        if out_kind == "xlsx":
+            df.to_excel(buf, index=False)
+            mime, ext = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
+        else:
+            buf.write(df.to_csv(index=False).encode("utf-8-sig"))  # Excelで文字化けしないBOM付き
+            mime, ext = "text/csv; charset=utf-8", "csv"
+        buf.seek(0)
+        return send_file(buf, mimetype=mime, as_attachment=True, download_name=f"{base}_郵便番号付き.{ext}")
+
+    return app
+
+
+if __name__ == "__main__":
+    create_app().run(host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
