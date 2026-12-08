@@ -54,8 +54,10 @@ def normalize(s: str) -> str:
     s = re.sub(r"\s+", "", s)
     s = s.replace("ヶ", "ケ").replace("ヵ", "ケ").replace("之", "ノ")
     s = re.sub(r"[‐‑‒–—―−]", "-", s)  # 長音「ー」はカタカナ地名に使われるので変換しない
-    # 漢数字＋丁目 → 算用数字
-    s = re.sub(r"([〇一二三四五六七八九十百]+)丁目", lambda m: f"{kanji_to_int(m.group(1))}丁目", s)
+    # 漢数字＋丁目・条・線・号・番町など → 算用数字（KEN_ALL側も同じ変換をかけるので表記揺れが揃う）
+    #   例: 山の手三条→山の手3条、南一条西→南1条西、東十二線→東12線
+    s = re.sub(r"([〇一二三四五六七八九十百]+)(丁目|条|線|号|番町|地割)",
+               lambda m: f"{kanji_to_int(m.group(1))}{m.group(2)}", s)
     return s
 
 
@@ -157,7 +159,7 @@ class PostalIndex:
                 if rest.startswith(c):
                     hits.append((p, c))
         if not hits:
-            return "", "見つからず", ""
+            return self._lookup_without_ward(candidates, rest)
         # 最長一致の市区町村（「市＋区」を優先）
         maxlen = max(len(c) for _, c in hits)
         hits = [h for h in hits if len(h[1]) == maxlen]
@@ -166,30 +168,54 @@ class PostalIndex:
         p, c = hits[0]
         rest = rest[len(c):]
 
-        towns = self.towns.get((p, c), [])
-        matched = [t for t in towns if t[0] and rest.startswith(t[0])]
-        if matched:
-            best_len = len(matched[0][0])
-            matched = [t for t in matched if len(t[0]) == best_len]
-            tname = matched[0][0]
-            zips = sorted({t[1] for t in matched})
-            if len(zips) == 1:
-                return zips[0], "一致", p + c + tname
-            # 丁目で絞り込み
-            m = re.match(r"(\d+)(?:丁目|-|$)", rest[len(tname):])
-            if m:
-                n = int(m.group(1))
-                z = sorted({t[1] for t in matched if t[2] and n in t[2]})
-                if len(z) == 1:
-                    return z[0], "一致(丁目判定)", p + c + tname
-            plain = sorted({t[1] for t in matched if t[2] is None})
-            if len(plain) == 1:
-                return plain[0], "要確認(候補複数)", p + c + tname
-            return zips[0], f"要確認(候補: {' / '.join(zips)})", p + c + tname
-
+        r = self._match_town(p, c, rest)
+        if r:
+            return r
         if (p, c) in self.city_default:
             return self.city_default[(p, c)], "市区町村のみ一致", p + c
         return "", "町域が見つからず", p + c
+
+    def _lookup_without_ward(self, candidates, rest):
+        """政令指定都市で区が省略された住所（例: 札幌市山の手3条）→ 全区の町域から探す"""
+        found = []
+        for p in candidates:
+            for c in self.cities[p]:
+                m = re.match(r"(.+?市)(.+区)$", c)
+                if m and rest.startswith(m.group(1)):
+                    r = self._match_town(p, c, rest[len(m.group(1)):])
+                    if r:
+                        found.append(r)
+        if not found:
+            return "", "見つからず", ""
+        best = max(len(r[2]) for r in found)
+        found = [r for r in found if len(r[2]) == best]
+        zips = sorted({r[0] for r in found})
+        if len(zips) == 1:
+            return zips[0], found[0][1] + "(区を補完)", found[0][2]
+        return zips[0], f"要確認(区の省略で候補複数: {' / '.join(fmt(z) for z in zips)})", found[0][2]
+
+    def _match_town(self, p, c, rest):
+        towns = self.towns.get((p, c), [])
+        matched = [t for t in towns if t[0] and rest.startswith(t[0])]
+        if not matched:
+            return None
+        best_len = len(matched[0][0])
+        matched = [t for t in matched if len(t[0]) == best_len]
+        tname = matched[0][0]
+        zips = sorted({t[1] for t in matched})
+        if len(zips) == 1:
+            return zips[0], "一致", p + c + tname
+        # 丁目で絞り込み
+        m = re.match(r"(\d+)(?:丁目|-|$)", rest[len(tname):])
+        if m:
+            n = int(m.group(1))
+            z = sorted({t[1] for t in matched if t[2] and n in t[2]})
+            if len(z) == 1:
+                return z[0], "一致(丁目判定)", p + c + tname
+        plain = sorted({t[1] for t in matched if t[2] is None})
+        if len(plain) == 1:
+            return plain[0], "要確認(候補複数)", p + c + tname
+        return zips[0], f"要確認(候補: {' / '.join(zips)})", p + c + tname
 
 
 def fmt(z: str) -> str:
