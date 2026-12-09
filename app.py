@@ -23,6 +23,7 @@ import io
 import os
 import re
 import unicodedata
+import urllib.parse
 from collections import defaultdict
 
 import pandas as pd
@@ -537,11 +538,12 @@ def fmt(z: str) -> str:
 def read_table(fs):
     name = (fs.filename or "").lower()
     data = fs.read()
-    if name.endswith((".xlsx", ".xlsm", ".xls")):
-        return pd.read_excel(io.BytesIO(data), dtype=str).fillna(""), "xlsx"
+    if name.endswith((".xlsx", ".xlsm", ".xls")):  # 全シートを読む
+        sheets = pd.read_excel(io.BytesIO(data), dtype=str, sheet_name=None)
+        return {k: v.fillna("") for k, v in sheets.items()}, "xlsx"
     for enc in ("utf-8-sig", "cp932"):
         try:
-            return pd.read_csv(io.BytesIO(data), dtype=str, encoding=enc).fillna(""), "csv"
+            return {"Sheet1": pd.read_csv(io.BytesIO(data), dtype=str, encoding=enc).fillna("")}, "csv"
         except UnicodeDecodeError:
             continue
     raise ValueError("CSVの文字コードを判定できませんでした（UTF-8 か Shift_JIS にしてください）")
@@ -654,7 +656,11 @@ async function convert(file) {
     const cd = r.headers.get('Content-Disposition') || '';
     const name = decodeURIComponent((cd.match(/filename\\*=UTF-8''([^;]+)/) || [, '郵便番号付き.xlsx'])[1]);
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
-    show('ダウンロードしました：' + name);
+    const done = decodeURIComponent(r.headers.get('X-Sheets-Done') || '');
+    const skipped = decodeURIComponent(r.headers.get('X-Sheets-Skipped') || '');
+    show('ダウンロードしました：' + name
+      + (done.includes('、') ? '（処理したシート：' + done + '）' : '')
+      + (skipped ? '／住所の列がないのでそのまま残したシート：' + skipped : ''));
   } catch (err) {
     show(err.message === 'Failed to fetch' || err.name === 'TypeError'
       ? 'サーバーにつながりませんでした。1分ほど待ってからもう一度お試しください（サーバーが起動中の場合があります）。'
@@ -758,21 +764,7 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
         out["office_records_loaded"] = offices.size
         return jsonify(out)
 
-    @app.post("/fill")
-    def fill():
-        if "file" not in request.files:
-            return jsonify(error="file を multipart/form-data で送ってください"), 400
-        fs = request.files["file"]
-        try:
-            df, kind = read_table(fs)
-            col = detect_column(df, request.form.get("column") or request.args.get("column"))
-            name_col = detect_name_column(
-                df, request.form.get("name_column") or request.args.get("name_column"), col)
-        except ValueError as e:
-            return jsonify(error=str(e)), 400
-        if len(df) > MAX_ROWS:
-            return jsonify(error=f"1回のアップロードは{MAX_ROWS}行までです（{len(df)}行ありました）"), 400
-
+    def fill_sheet(df, col, name_col):
         names = df[name_col] if name_col is not None else [""] * len(df)
         results = [lookup_one(a, n) for a, n in zip(df[col], names)]
         zip_col = find_zip_column(df, exclude=col)
@@ -810,18 +802,59 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
                     statuses.append(f"既存値と不一致（住所からは {fmt(z)}）")
             df[zip_col] = new_zips
             df["判定"] = statuses
+        return df
+
+    @app.post("/fill")
+    def fill():
+        if "file" not in request.files:
+            return jsonify(error="file を multipart/form-data で送ってください"), 400
+        fs = request.files["file"]
+        col_req = request.form.get("column") or request.args.get("column")
+        name_req = request.form.get("name_column") or request.args.get("name_column")
+        try:
+            sheets, kind = read_table(fs)
+        except ValueError as e:
+            return jsonify(error=str(e)), 400
+        total = sum(len(df) for df in sheets.values())
+        if total > MAX_ROWS:
+            return jsonify(error=f"1回のアップロードは{MAX_ROWS}行までです（全シートで{total}行ありました）"), 400
+
+        # シートごとに住所列を探して処理する。住所列のないシート（集計表・メモなど）はそのまま残す
+        done, skipped = [], []
+        for sheet_name, df in sheets.items():
+            if df.empty:
+                skipped.append(sheet_name)
+                continue
+            try:
+                col = detect_column(df, col_req)
+                name_col = detect_name_column(df, name_req, col)
+            except ValueError:
+                skipped.append(sheet_name)
+                continue
+            sheets[sheet_name] = fill_sheet(df, col, name_col)
+            done.append(sheet_name)
+        if not done:
+            first = next(iter(sheets.values()))
+            return jsonify(error="住所の列が見つかるシートがありませんでした。住所の列名を指定してください。"
+                                 f"（1枚目のシートの列: {list(first.columns)}）"), 400
 
         out_kind = (request.form.get("format") or request.args.get("format") or "xlsx").lower()
         base = os.path.splitext(fs.filename or "addresses")[0]
         buf = io.BytesIO()
-        if out_kind == "xlsx":
-            df.to_excel(buf, index=False)
+        if out_kind == "xlsx" or len(sheets) > 1:  # 複数シートはCSVにできないのでExcelで返す
+            with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+                for sheet_name, df in sheets.items():
+                    df.to_excel(xw, sheet_name=str(sheet_name)[:31], index=False)
             mime, ext = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx"
         else:
-            buf.write(df.to_csv(index=False).encode("utf-8-sig"))  # Excelで文字化けしないBOM付き
+            buf.write(next(iter(sheets.values())).to_csv(index=False).encode("utf-8-sig"))  # Excelで文字化けしないBOM付き
             mime, ext = "text/csv; charset=utf-8", "csv"
         buf.seek(0)
-        return send_file(buf, mimetype=mime, as_attachment=True, download_name=f"{base}_郵便番号付き.{ext}")
+        resp = send_file(buf, mimetype=mime, as_attachment=True, download_name=f"{base}_郵便番号付き.{ext}")
+        # 処理したシート・そのまま残したシートを画面に表示するためのヘッダー
+        resp.headers["X-Sheets-Done"] = urllib.parse.quote("、".join(map(str, done)))
+        resp.headers["X-Sheets-Skipped"] = urllib.parse.quote("、".join(map(str, skipped)))
+        return resp
 
     return app
 
