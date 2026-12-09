@@ -70,6 +70,7 @@ BLDG_FLOOR = re.compile(r"\d+階|地階・階層不明")
 def parse_chome_ranges(note: str):
     """町域の括弧内 '１～１９丁目' '１丁目、３丁目' などから丁目の集合を返す。読めなければ None"""
     note = unicodedata.normalize("NFKC", note)
+    note = re.sub(r"(北|南|東|西)$", "", note)  # 「１～１７丁目北」の方角は別に判定する
     if "丁目" not in note:
         return None
     nums = set()
@@ -84,6 +85,30 @@ def parse_chome_ranges(note: str):
             continue
         return None  # 番地指定など複雑な条件は丁目判定しない
     return nums or None
+
+
+def parse_banchi_ranges(note: str):
+    """括弧内の番地条件 '１～１００番地' '２、５－１番地' '２００番地以上' を [(下限, 上限)] にする。読めなければ None"""
+    note = unicodedata.normalize("NFKC", note or "")
+    if "番地" not in note or "丁目" in note:
+        return None
+    out = []
+    for part in re.split(r"[、,]", note.replace("番地", "")):
+        part = part.strip()
+        m = re.fullmatch(r"(\d+)(?:-\d+)?[~〜～](\d+)(?:-\d+)?", part)
+        if m:
+            out.append((int(m.group(1)), int(m.group(2))))
+            continue
+        m = re.fullmatch(r"(\d+)(?:-\d+)?以上", part)
+        if m:
+            out.append((int(m.group(1)), 10**9))
+            continue
+        m = re.fullmatch(r"(\d+)(?:-\d+)?(?:[~〜～]\d+)?", part)
+        if m:
+            out.append((int(m.group(1)), int(m.group(1))))
+            continue
+        return None
+    return out or None
 
 
 # ---------------------------------------------------------------- 辞書構築
@@ -114,7 +139,7 @@ class PostalIndex:
                 if not town:
                     self.city_default.setdefault((pref_n, city_n), zip7)
                     continue
-            chome = None
+            chome, note = None, ""
             m = PAREN.search(town)
             if m and BLDG_FLOOR.fullmatch(unicodedata.normalize("NFKC", m.group(1))):
                 # 高層ビルの階ごとの番号（例: 西新宿新宿センタービル（６階）／（地階・階層不明））
@@ -123,9 +148,10 @@ class PostalIndex:
                                  int(fm.group(1)) if fm else None, zip7))
                 continue
             if m:
+                note = normalize(m.group(1))
                 chome = parse_chome_ranges(m.group(1))
                 town = PAREN.sub("", town)
-            self.towns[(pref_n, city_n)].append((normalize(town), zip7, chome))
+            self.towns[(pref_n, city_n)].append((normalize(town), zip7, chome, note))
 
         for key in self.towns:  # 長い町域名から先に照合
             self.towns[key].sort(key=lambda t: -len(t[0]))
@@ -184,10 +210,19 @@ class PostalIndex:
         p, c = hits[0]
         rest = rest[len(c):]
 
-        r = self._match_town(p, c, rest)
+        r = self._match_town_variants(p, c, rest)
         if r:
             return r
+        # 町名が市区町村名と同じで省略されている（磯谷郡蘭越町56 → 蘭越町蘭越町56）
+        short = re.sub(r"^.+郡", "", c)
+        if re.match(r"\d", rest) and any(t[0] == short for t in self.towns.get((p, c), [])):
+            r = self._match_town(p, c, short + rest)
+            if r:
+                return r[0], "一致(町名を補完)", r[2]
         if (p, c) in self.city_default:
+            if rest and not re.match(r"\d", rest):
+                # 町名は書かれているが郵便番号簿に載っていない → 日本郵便の「以下に掲載がない場合」の番号が正式
+                return self.city_default[(p, c)], "一致(町名の掲載なし)", p + c
             return self.city_default[(p, c)], "市区町村のみ一致", p + c
         return "", "町域が見つからず", p + c
 
@@ -198,7 +233,7 @@ class PostalIndex:
             for c in self.cities[p]:
                 m = re.match(r"(.+?市)(.+区)$", c)
                 if m and rest.startswith(m.group(1)):
-                    r = self._match_town(p, c, rest[len(m.group(1)):])
+                    r = self._match_town_variants(p, c, rest[len(m.group(1)):])
                     if r:
                         found.append(r)
         if not found:
@@ -209,6 +244,27 @@ class PostalIndex:
         if len(zips) == 1:
             return zips[0], found[0][1] + "(区を補完)", found[0][2]
         return zips[0], f"要確認(区の省略で候補複数: {' / '.join(fmt(z) for z in zips)})", found[0][2]
+
+    def _match_town_variants(self, p, c, rest):
+        """住所の書き方の違いを順に試す
+        1. そのまま
+        2. 先頭の「字」「大字」を除く（字潮見 → 潮見、大字港町 → 港町）
+        3. 北海道の「条」の省略を補う（大町1-1-30 → 大町1条1-30）
+        4. 途中の「字」もすべて除く
+        """
+        variants = [rest]
+        v = re.sub(r"^(大字|字)", "", rest)
+        variants.append(v)
+        for x in (rest, v):
+            variants.append(re.sub(r"^(\D+?)(\d+)-", r"\g<1>\g<2>条", x, count=1))
+        variants.append(re.sub(r"大字|字", "", rest))
+        best = None
+        for i, x in enumerate(dict.fromkeys(variants)):
+            r = self._match_town(p, c, x)
+            if r and not r[1].startswith("要確認"):
+                return r
+            best = best or r
+        return best
 
     def _match_building(self, p, c, tname, after):
         """住所にビル名が書かれていれば、そのビル・階の郵便番号を返す"""
@@ -242,8 +298,38 @@ class PostalIndex:
         zips = sorted({t[1] for t in matched})
         if len(zips) == 1:
             return zips[0], "一致", p + c + tname
+        after = rest[len(tname):]
+        # 方角で絞り込み（平和通12-北6-35、本郷通9丁目北4番5号 → 括弧内「…丁目北」の行）
+        m = re.match(r"(\d+)(?:丁目)?-?(北|南|東|西)", after)
+        if m:
+            n, d = int(m.group(1)), m.group(2)
+            z = sorted({t[1] for t in matched if t[3].endswith(d) and (t[2] is None or n in t[2])})
+            if len(z) == 1:
+                return z[0], "一致(丁目判定)", p + c + tname
+        # 括弧内の地名で絞り込み（例: 町域（本町） と 住所「…本町…」）
+        z = sorted({t[1] for t in matched if t[3] and not re.search(r"\d", t[3])
+                    and any(tok and after.startswith(tok) for tok in re.split(r"[、,]", t[3]))})
+        if len(z) == 1:
+            return z[0], "一致(括弧条件)", p + c + tname
+        # 番地の範囲で絞り込み（例: 町域（１～１００番地）、（２００番地以上）、（その他））
+        m = re.match(r"(\d+)", after)
+        if m:
+            n = int(m.group(1))
+            inside, other = set(), set()
+            for t in matched:
+                rng = parse_banchi_ranges(t[3])
+                if rng is None:
+                    if re.search(r"その他|以外|除く", t[3]):
+                        other.add(t[1])
+                    continue
+                if any(lo <= n <= hi for lo, hi in rng):
+                    inside.add(t[1])
+            if len(inside) == 1:
+                return inside.pop(), "一致(番地判定)", p + c + tname
+            if not inside and len(other) == 1:
+                return other.pop(), "一致(番地判定)", p + c + tname
         # 丁目で絞り込み
-        m = re.match(r"(\d+)(?:丁目|-|$)", rest[len(tname):])
+        m = re.match(r"(\d+)(?:丁目|-|$)", after)
         if m:
             n = int(m.group(1))
             z = sorted({t[1] for t in matched if t[2] and n in t[2]})
@@ -578,6 +664,10 @@ def create_app(index_path=KEN_ALL_PATH, office_path=JIGYOSYO_PATH):
     @app.errorhandler(413)
     def too_large(_):
         return jsonify(error="ファイルが大きすぎます（10MBまで）"), 413
+
+    @app.get("/robots.txt")
+    def robots():
+        return "User-agent: *\nAllow: /\n", 200, {"Content-Type": "text/plain"}
 
     @app.get("/health")
     def health():
