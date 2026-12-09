@@ -307,10 +307,26 @@ class PostalIndex:
             if len(z) == 1:
                 return z[0], "一致(丁目判定)", p + c + tname
         # 括弧内の地名で絞り込み（例: 町域（本町） と 住所「…本町…」）
-        z = sorted({t[1] for t in matched if t[3] and not re.search(r"\d", t[3])
+        z = sorted({t[1] for t in matched if t[3]
                     and any(tok and after.startswith(tok) for tok in re.split(r"[、,]", t[3]))})
         if len(z) == 1:
             return z[0], "一致(括弧条件)", p + c + tname
+        # 丁目＋番地の指定（例: 八幡（５丁目１番地） と 八幡（その他））
+        m = re.match(r"(\d+)(?:丁目|-)(\d+)", after)
+        specific = [t for t in matched if re.fullmatch(r"\d+丁目\d+(?:[~～]\d+)?番地", t[3])]
+        if specific:
+            hit = set()
+            if m:
+                ch, bn = int(m.group(1)), int(m.group(2))
+                for t in specific:
+                    mm = re.fullmatch(r"(\d+)丁目(\d+)(?:[~～](\d+))?番地", t[3])
+                    if int(mm.group(1)) == ch and int(mm.group(2)) <= bn <= int(mm.group(3) or mm.group(2)):
+                        hit.add(t[1])
+            if len(hit) == 1:
+                return hit.pop(), "一致(番地判定)", p + c + tname
+            other = {t[1] for t in matched if re.search(r"その他|以外|除く", t[3])}
+            if not hit and len(other) == 1:
+                return other.pop(), "一致(番地判定)", p + c + tname
         # 番地の範囲で絞り込み（例: 町域（１～１００番地）、（２００番地以上）、（その他））
         m = re.match(r"(\d+)", after)
         if m:
@@ -335,6 +351,10 @@ class PostalIndex:
             z = sorted({t[1] for t in matched if t[2] and n in t[2]})
             if len(z) == 1:
                 return z[0], "一致(丁目判定)", p + c + tname
+        # 括弧の条件がない行が1つだけ → 条件に当てはまらない住所はその番号（例: 瀬棚区本町 と 瀬棚区本町（１区））
+        bare = sorted({t[1] for t in matched if not t[3]})
+        if len(bare) == 1:
+            return bare[0], "一致", p + c + tname
         plain = sorted({t[1] for t in matched if t[2] is None})
         if len(plain) == 1:
             return plain[0], "要確認(候補複数)", p + c + tname
